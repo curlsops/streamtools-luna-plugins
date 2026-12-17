@@ -1,6 +1,7 @@
 // Stream Tools Queue: lets the Stream Tools daemon (Twitch chat song requests) control TidaLunar.
 // It connects out to the daemon over a WebSocket, reports what is playing once a second, and runs commands it gets:
 //   {cmd:"playNext", ids:[trackId,...]}  {cmd:"next"}  {cmd:"play"}  {cmd:"pause"}   (each is answered with {event:"ack",cmd,ok,error})
+//   {cmd:"block"}  block the playing track in your TIDAL account and skip it (later: {event:"blocked",id,title,ok,error})
 //   {cmd:"superseded"}  another copy of this plugin connected after this one: stop (a reload can leave an old copy running)
 // It never reads or sends your login; it only uses the player's own PlayState / MediaItem.
 const core = luna.core.modules["@luna/core"];
@@ -66,6 +67,29 @@ function retire() {
   say("superseded by another copy of the plugin: retired");
 }
 
+// Block the playing track in your TIDAL account (the same as its right-click "Block", so mixes and radio stop suggesting it), then skip it.
+// TIDAL shows its usual "blocked, undo" toast and saves the block when that closes; the result is reported as {event:"blocked",id,ok,error}.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function blockCurrent() {
+  const item = await lib.MediaItem.fromPlaybackContext();
+  const id = item?.id;
+  if (id == null) throw new Error("nothing is playing");
+  if (item.contentType && item.contentType !== "track") throw new Error("only tracks can be blocked");
+  const redux = lib.redux;
+  let done = null;
+  const result = new Promise((resolve) => { done = resolve; });
+  const stop = redux.intercept(["blocks/COMMIT_BLOCK_SUCCESS", "blocks/COMMIT_BLOCK_FAIL"], unloads, (payload, type) => {
+    if (type === "blocks/COMMIT_BLOCK_FAIL") done({ ok: false, error: String(payload?.message ?? payload ?? "TIDAL refused the block") });
+    else if (String(payload?.itemId) === String(id)) done({ ok: true });
+  });
+  redux.actions["blocks/BLOCK"]({ context: { type: "UNKNOWN" }, itemId: id, itemType: "track" });
+  await sleep(400);
+  const now = await lib.MediaItem.fromPlaybackContext().catch(() => null);
+  if (String(now?.id) === String(id)) await lib.PlayState.next(); // TIDAL usually skips a blocked track itself; skip if it did not
+  // report the outcome without holding up the ack (TIDAL commits when its undo toast closes, a few seconds later)
+  Promise.race([result, sleep(15000).then(() => ({ ok: false, error: "TIDAL did not confirm the block (undone, or still pending)" }))])
+    .then((r) => { stop?.(); unloads.delete(stop); send({ event: "blocked", id: String(id), title: item.tidalItem?.title ?? null, ...r }); say("block " + id + " " + JSON.stringify(r)); });
+}
 async function run(msg) {
   if (msg.cmd === "superseded") return retire();
   if (retired) return;
@@ -75,6 +99,7 @@ async function run(msg) {
     else if (msg.cmd === "next") await ps.next();
     else if (msg.cmd === "play") await ps.play();
     else if (msg.cmd === "pause") await ps.pause();
+    else if (msg.cmd === "block") await blockCurrent();
     else throw new Error("unknown command " + msg.cmd);
     send({ event: "ack", cmd: msg.cmd, id: msg.id, ok: true });
     say("ran " + JSON.stringify(msg));

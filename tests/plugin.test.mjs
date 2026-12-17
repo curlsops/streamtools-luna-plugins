@@ -5,6 +5,9 @@ import { pathToFileURL } from "node:url";
 import path from "node:path";
 
 const calls = [];
+const interceptors = new Set();
+const fire = (type, payload) => { for (const e of [...interceptors]) if (e.types.includes(type)) e.cb(payload, type); };
+let blockReply = { type: "blocks/COMMIT_BLOCK_SUCCESS", payload: (p) => ({ context: p.context, itemId: p.itemId, itemType: p.itemType }) };
 const sockets = [];
 class FakeWebSocket {
   constructor(url) { this.url = url; this.sent = []; this.readyState = 0; sockets.push(this); setTimeout(() => { this.readyState = 1; this.onopen?.(); }, 5); }
@@ -24,6 +27,10 @@ globalThis.luna = { core: { modules: {
       nextMediaItem: async () => ({ id: 222 }),
       playNext: async (ids) => { if (ids.includes(666)) throw new Error("not streamable"); calls.push(["playNext", ids]); },
       next: async () => calls.push(["next"]), play: async () => calls.push(["play"]), pause: async () => calls.push(["pause"]),
+    },
+    redux: {
+      intercept: (types, unloads, cb) => { const e = { types: [].concat(types), cb }; interceptors.add(e); const u = () => interceptors.delete(e); unloads?.add(u); return u; },
+      actions: { "blocks/BLOCK": (p) => { calls.push(["block", p]); setTimeout(() => fire(blockReply.type, blockReply.payload(p)), 20); } },
     },
     MediaItem: { fromPlaybackContext: async () => ({ id: "111", tidalItem: { title: "Afterlife", artist: { name: "Holding Absence" }, duration: 227 } }) },
   },
@@ -78,6 +85,27 @@ test("runs commands and acknowledges them", async () => {
   assert.match(acks[12].error, /unknown command/);
 });
 
+test("block: blocks the playing track in TIDAL, skips it, acks at once and reports the saved block", async () => {
+  const ws = sockets[0];
+  calls.length = 0;
+  ws.onmessage({ data: JSON.stringify({ cmd: "block", id: 20 }) });
+  await wait(600);
+  assert.deepEqual(calls[0], ["block", { context: { type: "UNKNOWN" }, itemId: "111", itemType: "track" }]);
+  assert.deepEqual(calls[1], ["next"], "still on the blocked track, so it is skipped");
+  assert.equal(ws.sent.find((m) => m.event === "ack" && m.id === 20)?.ok, true);
+  const done = ws.sent.find((m) => m.event === "blocked");
+  assert.deepEqual(done, { event: "blocked", id: "111", title: "Afterlife", ok: true });
+  assert.equal(interceptors.size, 0, "the listener is removed afterwards");
+
+  blockReply = { type: "blocks/COMMIT_BLOCK_FAIL", payload: () => ({ message: "403" }) };
+  ws.onmessage({ data: JSON.stringify({ cmd: "block", id: 21 }) });
+  await wait(600);
+  const failed = ws.sent.filter((m) => m.event === "blocked").at(-1);
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /403/);
+  calls.length = 0;
+});
+
 test("the settings page has the status, switch, address and reconnect controls", () => {
   const titles = flatten(plugin.Settings()).filter((n) => n.props?.title).map((n) => n.props.title);
   assert.deepEqual(titles, ["Status", "Connect to Stream Tools", "Daemon address", "Reconnect", "Debug log"]);
@@ -93,7 +121,7 @@ test("a copy that is told it was superseded goes idle and does not reconnect", a
   await wait(3500);
   assert.equal(sockets.length, count, "a retired copy must not reconnect");
   assert.equal(ws.sent.length, before, "a retired copy must not run commands or report");
-  assert.equal(calls.filter((c) => c[0] === "next").length, 1, "the earlier next only");
+  assert.equal(calls.filter((c) => c[0] === "next").length, 0, "no next after retiring");
 });
 
 test("unloading stops the connection and the timers", async () => {

@@ -18,7 +18,9 @@ Lets the Stream Tools daemon (`streamtools`, Twitch chat song requests) control 
 
 - It connects **out** to the daemon on this PC (default `ws://127.0.0.1:18767`, changeable in the plugin's settings page) and reports what is
   playing once a second.
-- It runs three kinds of command: queue a track after the current one (`playNext`), skip, play/pause. Each is answered with an ack.
+- It runs these commands: queue a track after the current one (`playNext`), skip, play/pause, and `block`: block the playing track in your
+  TIDAL account (the same as right-click → Block, so mixes and radio stop suggesting it) and skip it. Each is answered with an ack; a
+  block also reports `{event: "blocked", ok}` once TIDAL has saved it.
 - It never reads or sends your Tidal login. It only uses the player's own `PlayState` and `MediaItem`.
 
 Settings (Luna Settings → Plugins → Stream Tools Queue): on/off switch, daemon address, a Reconnect button and a status line.
